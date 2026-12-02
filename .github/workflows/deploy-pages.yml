@@ -1,40 +1,130 @@
-name: Deploy to GitHub Pages
+# chapbook-host: cloudflare-pages 1
+# Written by Chapbook. GitHub builds your website and sends it to your own Cloudflare account.
+# Your Cloudflare key is kept here as a locked secret (CLOUDFLARE_API_TOKEN), never in a file.
+name: Deploy to Cloudflare Pages
 on:
-  workflow_dispatch:
+  workflow_dispatch: {}
   push:
     branches: [main]
 permissions:
   contents: read
-  pages: write
-  id-token: write
+  deployments: write
 concurrency: { group: pages, cancel-in-progress: true }
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: 20, cache: npm }
-      - run: npm ci
-      # Decide the base path: a custom domain (CNAME present at the repo root or in
-      # public/) serves the site at "/"; otherwise it's a GitHub Pages project site
-      # under "/<repo>/". $GITHUB_REPOSITORY is "owner/repo" on every trigger.
-      - name: Resolve BASE_PATH
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with: { node-version: 22.12.0, cache: npm }
+      - name: Install
+        run: npm ci
+      - name: Build the website
+        run: npm run build
+        env: { BASE_PATH: / }
+      - name: Keep the finished website
         run: |
-          if [ -f CNAME ] || [ -f public/CNAME ]; then
-            echo "Custom domain detected (CNAME) — serving at /"
-            echo "BASE_PATH=/" >> "$GITHUB_ENV"
-          else
-            echo "BASE_PATH=/${GITHUB_REPOSITORY##*/}/" >> "$GITHUB_ENV"
-          fi
-      - run: npm run build
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
-        with: { path: ./dist }
+          mkdir -p "$RUNNER_TEMP/website"
+          cp -R dist "$RUNNER_TEMP/website/dist"
+          if [ -f public/CNAME ]; then cp public/CNAME "$RUNNER_TEMP/website/CNAME"; elif [ -f CNAME ]; then cp CNAME "$RUNNER_TEMP/website/CNAME"; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: website
+          path: ${{ runner.temp }}/website
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
   deploy:
     needs: build
-    runs-on: ubuntu-latest
-    environment: { name: github-pages, url: "${{ steps.deployment.outputs.page_url }}" }
+    runs-on: ubuntu-24.04
+    # actions: write only to delete this run's own kept website at the end (fix round 2 re-review,
+    # minor 3): a private website's Actions storage is small.
+    permissions:
+      contents: read
+      deployments: write
+      actions: write
+    env:
+      PROJECT: 'owner-test-public-1130'
+      CF: https://api.cloudflare.com/client/v4
+      WRANGLER_SEND_METRICS: 'false'
+    defaults:
+      run:
+        working-directory: website
     steps:
-      - id: deployment
-        uses: actions/deploy-pages@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: { name: website, path: website }
+      - name: Keep only the website
+        run: |
+          find . -mindepth 1 -maxdepth 1 ! -name dist ! -name CNAME -exec rm -rf {} +
+          [ -d dist ] || { echo "::error title=chapbook::no-website"; exit 1; }
+          rm -rf dist/_worker.js
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with: { node-version: 22.12.0, package-manager-cache: false }
+      - name: Cloudflare key is saved
+        id: key
+        env: { CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_API_TOKEN }}" }
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::notice title=chapbook::waiting-for-key"
+            echo "go=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "go=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Cloudflare key works
+        if: steps.key.outputs.go == 'yes'
+        env: { CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_API_TOKEN }}" }
+        run: |
+          code=$(curl -sS -o "$RUNNER_TEMP/accounts.json" -w '%{http_code}' -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$CF/accounts?per_page=50" || echo 000)
+          if [ "$code" = 401 ] || [ "$code" = 403 ] || [ "$code" = 400 ]; then echo "::error title=chapbook::key-wrong"; exit 1; fi
+          if [ "$code" != 200 ]; then echo "::error title=chapbook::cloudflare-unreachable"; exit 1; fi
+          n=$(jq '.result | length' "$RUNNER_TEMP/accounts.json")
+          if [ "$n" = 0 ]; then echo "::error title=chapbook::key-no-account"; exit 1; fi
+          if [ "$n" != 1 ]; then echo "::error title=chapbook::key-many-accounts"; exit 1; fi
+          echo "CLOUDFLARE_ACCOUNT_ID=$(jq -r '.result[0].id' "$RUNNER_TEMP/accounts.json")" >> "$GITHUB_ENV"
+      - name: Cloudflare key may publish websites
+        if: steps.key.outputs.go == 'yes'
+        env: { CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_API_TOKEN }}" }
+        run: |
+          code=$(curl -sS -o "$RUNNER_TEMP/project.json" -w '%{http_code}' -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$CF/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$PROJECT" || echo 000)
+          if [ "$code" = 401 ] || [ "$code" = 403 ]; then echo "::error title=chapbook::key-no-pages"; exit 1; fi
+          if [ "$code" = 404 ]; then
+            npx --yes wrangler@4.160.1 pages project create "$PROJECT" --production-branch main || { echo "::error title=chapbook::project-not-made"; exit 1; }
+          elif [ "$code" = 200 ]; then
+            if [ "$(jq -r '.result.source.type // "none"' "$RUNNER_TEMP/project.json")" != none ]; then echo "::error title=chapbook::name-taken"; exit 1; fi
+          else
+            echo "::error title=chapbook::cloudflare-unreachable"; exit 1
+          fi
+      - name: Upload to Cloudflare
+        if: steps.key.outputs.go == 'yes'
+        env: { CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_API_TOKEN }}" }
+        run: npx --yes wrangler@4.160.1 pages deploy dist --project-name "$PROJECT" --branch main --commit-dirty=true --no-bundle
+      - name: Attach your own address
+        if: steps.key.outputs.go == 'yes' && hashFiles('website/CNAME') != ''
+        env: { CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_API_TOKEN }}" }
+        run: |
+          domain=$(head -n 1 CNAME)
+          domain=$(echo "$domain" | tr -d '[:space:]')
+          code=$(curl -sS -o "$RUNNER_TEMP/domain.json" -w '%{http_code}' -X POST -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H "Content-Type: application/json" --data "{\"name\":\"$domain\"}" "$CF/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$PROJECT/domains" || echo 000)
+          if [ "$code" != 200 ] && [ "$code" != 409 ] && ! grep -q 'already' "$RUNNER_TEMP/domain.json"; then echo "::warning title=chapbook::address-not-attached"; fi
+      - name: Tell Chapbook the address
+        if: steps.key.outputs.go == 'yes'
+        env: { GH_TOKEN: "${{ github.token }}", CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_API_TOKEN }}" }
+        run: |
+          sub=$(curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$CF/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$PROJECT" | jq -r '.result.subdomain // empty')
+          [ -n "$sub" ] || { echo "::warning title=chapbook::address-unknown"; exit 0; }
+          id=$(gh api "repos/$GITHUB_REPOSITORY/deployments" --input - --jq .id <<JSON
+          {"ref":"$GITHUB_SHA","environment":"cloudflare","auto_merge":false,"required_contexts":[],"production_environment":true}
+          JSON
+          )
+          gh api "repos/$GITHUB_REPOSITORY/deployments/$id/statuses" -f state=success -f environment_url="https://$sub/" -f log_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > /dev/null
+      - name: Remove the kept website
+        if: always()
+        continue-on-error: true
+        working-directory: ${{ github.workspace }}
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          ids=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[] | select(.name == "website") | .id' || true)
+          for id in $ids; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" || true; done
